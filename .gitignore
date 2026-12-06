@@ -31,3 +31,4 @@ storage/**/*.webm
 storage/songs/metadata/*.json
 storage/waveforms/*.json
 storage/waveforms/*.tmp
+storage/separations/

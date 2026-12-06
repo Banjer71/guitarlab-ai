@@ -14,6 +14,17 @@ from fastapi import File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
 try:
+    from . import disband
+    from .separation_manager import (
+        DuplicateReservation,
+        LOCAL_SUBMISSION_UNKNOWN,
+        LOCAL_SUBMITTING,
+        ReservationConflict,
+        SeparationManager,
+        SeparationManagerError,
+        StaleSeparationUpdate,
+    )
+    from .separation_storage import SeparationStorageError
     from .waveforms import (
         AudioProcessingTimeoutError,
         FFmpegUnavailableError,
@@ -24,6 +35,17 @@ try:
         generate_waveform,
     )
 except ImportError:
+    import disband
+    from separation_manager import (
+        DuplicateReservation,
+        LOCAL_SUBMISSION_UNKNOWN,
+        LOCAL_SUBMITTING,
+        ReservationConflict,
+        SeparationManager,
+        SeparationManagerError,
+        StaleSeparationUpdate,
+    )
+    from separation_storage import SeparationStorageError
     from waveforms import (
         AudioProcessingTimeoutError,
         FFmpegUnavailableError,
@@ -38,6 +60,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SONGS_DIRECTORY = PROJECT_ROOT / "storage" / "songs"
 METADATA_DIRECTORY = SONGS_DIRECTORY / "metadata"
 WAVEFORMS_DIRECTORY = PROJECT_ROOT / "storage" / "waveforms"
+SEPARATION_MANAGER = SeparationManager()
 MAX_WAVEFORM_JSON_BYTES = 64 * 1024
 MAX_UPLOAD_SIZE = 50 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
@@ -185,6 +208,259 @@ def get_song_audio(song_id: str):
         raise HTTPException(status_code=404, detail="Song audio file not found.")
 
     return FileResponse(audio_path, media_type=content_type)
+
+
+@app.post("/songs/{song_id}/separation", status_code=202)
+async def create_song_separation(song_id: str):
+    if re.fullmatch(r"[0-9a-fA-F]{32}", song_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid song ID.")
+
+    song_id = song_id.lower()
+    # Serialize validation, reading, and reservation with DELETE's per-song lock.
+    # The lock is released before awaiting the remote client.
+    try:
+        with _waveform_lock(song_id):
+            song_id, audio_path = _resolve_waveform_source(song_id)
+            try:
+                audio_size = audio_path.stat().st_size
+            except OSError:
+                raise HTTPException(status_code=404, detail="Song audio file not found.") from None
+            if audio_size > MAX_UPLOAD_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail="File is too large. Maximum upload size is 50 MB.",
+                )
+            if audio_size <= 0:
+                raise HTTPException(status_code=422, detail="Song audio file is empty or invalid.")
+            try:
+                with audio_path.open("rb") as audio_file:
+                    audio_content = audio_file.read(MAX_UPLOAD_SIZE + 1)
+            except OSError:
+                raise HTTPException(status_code=404, detail="Song audio file could not be read.") from None
+            if len(audio_content) > MAX_UPLOAD_SIZE:
+                raise HTTPException(
+                    status_code=413,
+                    detail="File is too large. Maximum upload size is 50 MB.",
+                )
+            if not audio_content:
+                raise HTTPException(status_code=422, detail="Song audio file is empty or invalid.")
+            try:
+                reservation = SEPARATION_MANAGER.reserve(song_id)
+            except DuplicateReservation:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This song already has an active separation.",
+                ) from None
+            except ReservationConflict:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Another separation is already in progress.",
+                ) from None
+            except (SeparationManagerError, SeparationStorageError):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Separation state is unavailable.",
+                ) from None
+    except HTTPException:
+        raise
+
+    job_name = reservation["job_name"]
+    revision = reservation["revision"]
+
+    async def record_ambiguous_submission() -> None:
+        try:
+            SEPARATION_MANAGER.mark_submission_unknown(
+                song_id, job_name, expected_revision=revision
+            )
+        except (SeparationManagerError, SeparationStorageError):
+            # The durable submitting reservation still prevents a duplicate POST.
+            raise HTTPException(
+                status_code=503,
+                detail="Separation state could not be updated.",
+            ) from None
+
+    async def record_definite_rejection() -> None:
+        try:
+            SEPARATION_MANAGER.record_rejection(
+                song_id, job_name, expected_revision=revision
+            )
+        except (SeparationManagerError, SeparationStorageError):
+            raise HTTPException(
+                status_code=503,
+                detail="Separation state is unavailable.",
+            ) from None
+
+    try:
+        response = await disband.create_separation(audio_content, name=job_name)
+    except disband.DisbandHTTPError as error:
+        if 400 <= error.status_code < 500:
+            await record_definite_rejection()
+            raise HTTPException(
+                status_code=502,
+                detail="Disband rejected the separation request.",
+            ) from None
+        await record_ambiguous_submission()
+        raise HTTPException(
+            status_code=502,
+            detail="Disband could not confirm the separation request.",
+        ) from None
+    except disband.DisbandTimeoutError:
+        await record_ambiguous_submission()
+        raise HTTPException(
+            status_code=504,
+            detail="Disband did not confirm the separation request in time.",
+        ) from None
+    except disband.DisbandTransportError:
+        await record_ambiguous_submission()
+        raise HTTPException(
+            status_code=502,
+            detail="Disband could not confirm the separation request.",
+        ) from None
+    except disband.DisbandConfigurationError:
+        await record_definite_rejection()
+        raise HTTPException(
+            status_code=503,
+            detail="Separation service is not configured.",
+        ) from None
+    except disband.DisbandResponseError:
+        await record_ambiguous_submission()
+        raise HTTPException(
+            status_code=502,
+            detail="Disband returned an invalid response.",
+        ) from None
+    except Exception:
+        # An unexpected client failure may have happened after submission.
+        await record_ambiguous_submission()
+        raise HTTPException(
+            status_code=502,
+            detail="Disband could not confirm the separation request.",
+        ) from None
+
+    try:
+        # The real client validates before returning; validate again at this
+        # boundary so mocked or alternate clients cannot persist malformed data.
+        response = disband._validate_separation_response(response)
+        separation_id = response["id"]
+        remote_status = response["status"]
+        saved = SEPARATION_MANAGER.transition(
+            song_id,
+            job_name,
+            remote_status,
+            expected_revision=revision,
+            details={"separation_id": separation_id},
+        )
+    except disband.DisbandResponseError:
+        await record_ambiguous_submission()
+        raise HTTPException(
+            status_code=502,
+            detail="Disband returned an invalid response.",
+        ) from None
+    except (SeparationManagerError, SeparationStorageError):
+        raise HTTPException(
+            status_code=503,
+            detail="Separation state could not be updated.",
+        ) from None
+
+    return {
+        "song_id": song_id,
+        "job_name": job_name,
+        "separation_id": separation_id,
+        "status": saved["status"],
+    }
+
+
+async def _reconcile_active_separation() -> dict:
+    """Match an uncertain local reservation against Disband's named jobs.
+
+    This is an internal recovery operation for a future status endpoint or
+    operator workflow. It never submits a new separation.
+    """
+    try:
+        state = SEPARATION_MANAGER.read_state()
+    except (SeparationManagerError, SeparationStorageError):
+        return {"outcome": "state_unavailable"}
+
+    active = state["active_job"]
+    if active is None or active["status"] not in {LOCAL_SUBMITTING, LOCAL_SUBMISSION_UNKNOWN}:
+        return {"outcome": "not_required"}
+
+    try:
+        remote_jobs = await disband.list_separations()
+    except disband.DisbandResponseError:
+        return {"outcome": "invalid_response", "job_name": active["job_name"]}
+    except disband.DisbandServiceError:
+        return {
+            "outcome": "unavailable",
+            "job_name": active["job_name"],
+        }
+    except Exception:
+        return {
+            "outcome": "unavailable",
+            "job_name": active["job_name"],
+        }
+
+    # Validate the whole response before applying any state change. The client
+    # already validates list pages, but this boundary also protects against an
+    # alternate or mocked client returning malformed data.
+    if not isinstance(remote_jobs, list):
+        return {"outcome": "invalid_response", "job_name": active["job_name"]}
+    validated_jobs = []
+    for remote_job in remote_jobs:
+        try:
+            validated_jobs.append(disband._validate_separation_response(remote_job))
+        except disband.DisbandResponseError:
+            return {"outcome": "invalid_response", "job_name": active["job_name"]}
+
+    matching_jobs = [
+        remote_job
+        for remote_job in validated_jobs
+        if remote_job.get("name") == active["job_name"]
+    ]
+    if len(matching_jobs) != 1:
+        outcome = "not_found" if not matching_jobs else "ambiguous"
+        revision = state["revision"]
+        if active["status"] == LOCAL_SUBMITTING:
+            try:
+                updated = SEPARATION_MANAGER.mark_submission_unknown(
+                    active["song_id"],
+                    active["job_name"],
+                    expected_revision=revision,
+                )
+                revision = updated["revision"]
+            except StaleSeparationUpdate:
+                return {"outcome": "stale", "job_name": active["job_name"]}
+            except (SeparationManagerError, SeparationStorageError):
+                return {"outcome": "state_unavailable", "job_name": active["job_name"]}
+        return {
+            "outcome": outcome,
+            "song_id": active["song_id"],
+            "job_name": active["job_name"],
+            "status": LOCAL_SUBMISSION_UNKNOWN,
+            "revision": revision,
+        }
+
+    remote_job = matching_jobs[0]
+    try:
+        saved = SEPARATION_MANAGER.transition(
+            active["song_id"],
+            active["job_name"],
+            remote_job["status"],
+            expected_revision=state["revision"],
+            details={"separation_id": remote_job["id"]},
+        )
+    except StaleSeparationUpdate:
+        return {"outcome": "stale", "job_name": active["job_name"]}
+    except (SeparationManagerError, SeparationStorageError):
+        return {"outcome": "state_unavailable", "job_name": active["job_name"]}
+
+    return {
+        "outcome": "reconciled",
+        "song_id": active["song_id"],
+        "job_name": active["job_name"],
+        "separation_id": remote_job["id"],
+        "status": saved["status"],
+        "revision": saved["revision"],
+    }
 
 
 @app.delete("/songs/{song_id}")
