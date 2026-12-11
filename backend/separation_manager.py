@@ -193,11 +193,17 @@ class SeparationManager:
         )
 
     def record_rejection(
-        self, song_id: str, job_name: str, *, expected_revision: int
+        self,
+        song_id: str,
+        job_name: str,
+        *,
+        expected_revision: int,
+        details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a definite local rejection and release the slot."""
         return self._apply_transition(
-            song_id, job_name, LOCAL_REJECTED, expected_revision=expected_revision
+            song_id, job_name, LOCAL_REJECTED,
+            expected_revision=expected_revision, details=details,
         )
 
     def _apply_transition(
@@ -258,3 +264,19 @@ class SeparationManager:
         if active is None or active["status"] not in RECONCILIATION_STATUSES:
             return []
         return [dict(active, revision=state["revision"])]
+
+    def remove_song_record(self, song_id: str) -> dict[str, Any] | None:
+        """Remove terminal history for a song, refusing to discard an active job."""
+        removed: dict[str, Any] = {}
+
+        def mutate(state: dict[str, Any]) -> None:
+            self._validate_state(state)
+            active = state["active_job"]
+            if active is not None and active["song_id"] == song_id:
+                raise ReservationConflict("Cannot delete a song with an active separation.")
+            record = state["songs"].pop(song_id, None)
+            if record is not None:
+                removed.update(record)
+
+        self.storage.update_state(mutate)
+        return removed or None

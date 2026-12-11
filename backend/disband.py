@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import os
+import re
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
@@ -21,6 +23,7 @@ REQUEST_TIMEOUT = httpx.Timeout(
     write=120.0,
     pool=10.0,
 )
+MAX_STEM_DOWNLOAD_BYTES = 100 * 1024 * 1024
 
 MAIN_STEMS = (
     "vocals",
@@ -60,9 +63,15 @@ class DisbandTransportError(DisbandServiceError):
 class DisbandHTTPError(DisbandServiceError):
     """Raised for non-success HTTP responses from Disband."""
 
-    def __init__(self, status_code: int, problem_type: str | None = None) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        problem_type: str | None = None,
+        request_id: str | None = None,
+    ) -> None:
         self.status_code = status_code
         self.problem_type = problem_type
+        self.request_id = request_id
         message = f"Disband API returned HTTP {status_code}"
         if problem_type:
             message += f" ({problem_type})"
@@ -128,7 +137,7 @@ def _problem_type(response: httpx.Response) -> str | None:
     """Read the documented problem type from an HTTP error, if present."""
     try:
         body = response.json()
-    except (ValueError, json.JSONDecodeError):
+    except (ValueError, UnicodeDecodeError):
         return None
     if not isinstance(body, dict):
         return None
@@ -143,6 +152,24 @@ def _problem_type(response: httpx.Response) -> str | None:
     ):
         return None
     return problem_type
+
+
+def _problem_request_id(response: httpx.Response, *, api_key: str = "") -> str | None:
+    """Read Disband's documented request_id field, rejecting unsafe values."""
+    try:
+        body = response.json()
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(body, dict):
+        return None
+    request_id = body.get("request_id")
+    if (
+        not isinstance(request_id, str)
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", request_id, flags=re.ASCII) is None
+        or (api_key and api_key in request_id)
+    ):
+        return None
+    return request_id
 
 
 def is_terminal_status(status: object) -> bool:
@@ -243,7 +270,8 @@ async def _request_json(
         api_key = headers.get("Authorization", "").removeprefix("Bearer ")
         if problem_type and api_key:
             problem_type = problem_type.replace(api_key, "[redacted]")
-        raise DisbandHTTPError(response.status_code, problem_type)
+        request_id = _problem_request_id(response, api_key=api_key)
+        raise DisbandHTTPError(response.status_code, problem_type, request_id)
 
     try:
         data = response.json()
@@ -336,3 +364,92 @@ async def list_separations(*, limit: int | None = None) -> list[dict[str, Any]]:
             raise DisbandResponseError("Disband repeated a pagination cursor.")
         seen_cursors.add(next_cursor)
         cursor = next_cursor
+
+
+def _validate_download_url(url: str) -> None:
+    """Accept public HTTPS targets only; download requests carry no API headers."""
+    try:
+        parsed = urlsplit(url)
+        host = parsed.hostname
+        if (
+            parsed.scheme != "https" or not host or parsed.username or parsed.password
+            or parsed.port not in (None, 443) or parsed.fragment
+        ):
+            raise ValueError
+        if host.lower() == "localhost" or host.lower().endswith(".localhost") or host.lower().endswith(".local"):
+            raise ValueError
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            address = None
+        if address is not None and not address.is_global:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise DisbandResponseError("Disband returned an invalid stem URL.") from None
+
+
+async def download_stem(
+    url: str,
+    *,
+    destination: str | os.PathLike[str],
+    expected_bytes: int | None = None,
+) -> int:
+    """Stream a stem to a caller-owned temporary file without forwarding credentials.
+
+    ``destination`` should be a temporary path on the same filesystem as the
+    eventual stem. The caller should atomically rename it after validation.
+    """
+    _validate_download_url(url)
+    if expected_bytes is not None and (type(expected_bytes) is not int or expected_bytes <= 0):
+        raise DisbandResponseError("Disband returned an invalid stem size.")
+    if expected_bytes is not None and expected_bytes > MAX_STEM_DOWNLOAD_BYTES:
+        raise DisbandResponseError("Downloaded stem exceeds the size limit.")
+
+    target = Path(destination)
+    def discard_partial() -> None:
+        if target is not None:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    size = 0
+    current_url = url
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=False) as client:
+            for redirect_count in range(6):
+                _validate_download_url(current_url)
+                async with client.stream("GET", current_url) as response:
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("location")
+                        if not location or redirect_count == 5:
+                            raise DisbandResponseError("Stem download returned an invalid redirect.")
+                        current_url = urljoin(current_url, location)
+                        _validate_download_url(current_url)
+                        continue
+                    if response.status_code != 200:
+                        raise DisbandHTTPError(response.status_code)
+                    with target.open("wb") as output:
+                        async for chunk in response.aiter_bytes():
+                            size += len(chunk)
+                            if size > MAX_STEM_DOWNLOAD_BYTES:
+                                raise DisbandResponseError("Downloaded stem exceeds the size limit.")
+                            if expected_bytes is not None and size > expected_bytes:
+                                raise DisbandResponseError("Downloaded stem size did not match the response.")
+                            output.write(chunk)
+                        output.flush()
+                        os.fsync(output.fileno())
+                break
+    except httpx.TimeoutException:
+        discard_partial()
+        raise DisbandTimeoutError("The stem download timed out.") from None
+    except httpx.RequestError:
+        discard_partial()
+        raise DisbandTransportError("Could not download the stem.") from None
+    except BaseException:
+        discard_partial()
+        raise
+    if size <= 0 or (expected_bytes is not None and size != expected_bytes):
+        discard_partial()
+        raise DisbandResponseError("Downloaded stem size did not match the response.")
+    return size

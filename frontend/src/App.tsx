@@ -1,5 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type MouseEvent } from "react";
 import './App.css'
+import {
+  alignTrack,
+  applyTrackMix,
+  discoverStudioTracks,
+  formatDisbandRejection,
+  INSTRUMENT_NAMES,
+  pauseTogether,
+  playTogether,
+  resetAtLoopEnd,
+  seekTogether,
+  setRateTogether,
+  unloadTogether,
+  type StudioTrack,
+} from "./audioStudio";
 
 interface Song {
   id: string;
@@ -23,6 +37,25 @@ type WaveformData = {
   duration_seconds: number;
   peaks: number[];
 };
+
+type SeparationInfo = {
+  song_id: string;
+  separation_id: string;
+  job_name: string;
+  disband_id: string | null;
+  status: string;
+  disband_error?: { status_code?: number; problem_type?: string; request_id?: string } | null;
+};
+
+type StemInfo = {
+  name: string;
+  silent: boolean;
+  bytes: number | null;
+};
+
+type StemTrack = StudioTrack;
+
+type TrackPreference = { muted: boolean; volume: number };
 
 const API_BASE_URL = "http://127.0.0.1:8000";
 const waveformCache = new Map<string, WaveformData>();
@@ -89,6 +122,20 @@ function App() {
   const [uploadMessage, setUploadMessage] = useState("");
   const [uploadError, setUploadError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
+  const stemAudioRefs = useRef(new Map<string, HTMLAudioElement>());
+  const [separation, setSeparation] = useState<SeparationInfo | null>(null);
+  const [separationStatus, setSeparationStatus] = useState("none");
+  const [separationError, setSeparationError] = useState("");
+  const [separationBusy, setSeparationBusy] = useState(false);
+  const [separationRefresh, setSeparationRefresh] = useState(0);
+  const [stemTracks, setStemTracks] = useState<StemTrack[]>([]);
+  const stemTracksRef = useRef<StemTrack[]>([]);
+  const [trackPreferences, setTrackPreferences] = useState<Record<string, TrackPreference>>({});
+  const trackPreferencesRef = useRef<Record<string, TrackPreference>>({});
+  const [soloTrack, setSoloTrack] = useState<string | null>(null);
+  const soloTrackRef = useRef<string | null>(null);
+  const [playbackMode, setPlaybackMode] = useState<"original" | "studio">("original");
+  const playbackModeRef = useRef<"original" | "studio">("original");
   const deletingSongIdsRef = useRef(new Set<string>());
   const waveformSvgRef = useRef<SVGSVGElement>(null);
   const waveformGroupRef = useRef<SVGGElement>(null);
@@ -103,7 +150,9 @@ function App() {
   const loopEndRef = useRef<number | null>(null);
   const [currentSong, setCurrentSong] = useState<Song | null>(null);
   const currentSongRef = useRef<Song | null>(null);
-  currentSongRef.current = currentSong;
+  useEffect(() => {
+    currentSongRef.current = currentSong;
+  }, [currentSong]);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isAudioLoading, setIsAudioLoading] = useState(false);
   const [playbackError, setPlaybackError] = useState("");
@@ -119,7 +168,50 @@ function App() {
   const [waveformBufferStart, setWaveformBufferStart] = useState(0);
   const [waveformLoading, setWaveformLoading] = useState(false);
   const [waveformError, setWaveformError] = useState("");
-  waveformDurationRef.current = waveform?.duration_seconds ?? 0;
+  useEffect(() => {
+    stemTracksRef.current = stemTracks;
+  }, [stemTracks]);
+  useEffect(() => {
+    trackPreferencesRef.current = trackPreferences;
+  }, [trackPreferences]);
+  useEffect(() => {
+    soloTrackRef.current = soloTrack;
+  }, [soloTrack]);
+  useEffect(() => {
+    playbackModeRef.current = playbackMode;
+  }, [playbackMode]);
+  useEffect(() => {
+    waveformDurationRef.current = waveform?.duration_seconds ?? 0;
+  }, [waveform]);
+
+  const setStemTrackState = useCallback((name: string, update: Partial<StemTrack>) => {
+    setStemTracks((tracks) => tracks.map((track) => track.name === name ? { ...track, ...update } : track));
+  }, []);
+
+  const synchronizeStemTracks = useCallback((time: number, startPlayback = false) => {
+    for (const track of stemTracksRef.current) {
+      if (track.silent || track.loadState === "error") continue;
+      const audio = stemAudioRefs.current.get(track.name);
+      if (!audio) continue;
+      const preference = trackPreferencesRef.current[track.name] ?? { muted: false, volume: 1 };
+      applyTrackMix(audio, preference, soloTrackRef.current === null || soloTrackRef.current === track.name);
+      alignTrack(audio, time, playbackRateRef.current);
+      if (startPlayback && audio.paused) {
+        void playTogether([{ audio, position: time, rate: playbackRateRef.current }], () => {
+          setStemTrackState(track.name, { loadState: "error", error: "Playback failed" });
+        });
+      }
+    }
+  }, [setStemTrackState]);
+
+  const seekPlayback = useCallback((nextTime: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (playbackModeRef.current === "studio") {
+      const tracks = [...stemAudioRefs.current.values()];
+      seekTogether(audio, tracks, nextTime);
+    } else audio.currentTime = nextTime;
+  }, []);
 
   const updateWaveformPosition = useCallback((time: number, mediaDuration: number | null) => {
     const durationSeconds = mediaDuration !== null && mediaDuration > 0
@@ -185,20 +277,27 @@ function App() {
         animationFrame = null;
         return;
       }
+      if (playbackModeRef.current === "studio") synchronizeStemTracks(audio.currentTime);
       updateWaveformPosition(audio.currentTime, Number.isFinite(audio.duration) ? audio.duration : null);
       animationFrame = requestAnimationFrame(animateWaveform);
     };
     const handlePlay = () => {
       setIsPlaying(true);
+      if (playbackModeRef.current === "studio") {
+        audio.muted = true;
+        synchronizeStemTracks(audio.currentTime, true);
+      }
       if (animationFrame === null) animationFrame = requestAnimationFrame(animateWaveform);
     };
     const handlePause = () => {
       setIsPlaying(false);
+      pauseTogether([...stemAudioRefs.current.values()]);
       stopWaveformAnimation();
       updateWaveformPosition(audio.currentTime, Number.isFinite(audio.duration) ? audio.duration : null);
     };
     const handleEnded = () => {
       setIsPlaying(false);
+      pauseTogether([...stemAudioRefs.current.values()]);
       stopWaveformAnimation();
       updateWaveformPosition(audio.currentTime, Number.isFinite(audio.duration) ? audio.duration : null);
     };
@@ -207,19 +306,22 @@ function App() {
     const handleTimeUpdate = () => {
       if (!Number.isFinite(audio.currentTime)) return;
 
-      const start = loopStartRef.current;
-      const end = loopEndRef.current;
-      if (start !== null && end !== null && audio.currentTime >= end) {
-        audio.currentTime = start;
-        setCurrentTime(start);
-        updateWaveformPosition(start, audio.duration);
+      const loopReset = resetAtLoopEnd(audio.currentTime, loopStartRef.current, loopEndRef.current);
+      if (loopReset !== null) {
+        if (playbackModeRef.current === "studio") seekTogether(audio, [...stemAudioRefs.current.values()], loopReset);
+        else audio.currentTime = loopReset;
+        setCurrentTime(loopReset);
+        updateWaveformPosition(loopReset, audio.duration);
         return;
       }
+      if (playbackModeRef.current === "studio") synchronizeStemTracks(audio.currentTime);
       setCurrentTime(audio.currentTime);
       updateWaveformPosition(audio.currentTime, Number.isFinite(audio.duration) ? audio.duration : null);
     };
     const updateDuration = () => {
       audio.playbackRate = playbackRateRef.current;
+      audio.preservesPitch = true;
+      if (playbackModeRef.current === "studio") synchronizeStemTracks(audio.currentTime);
       setDuration(
         audio.readyState >= HTMLMediaElement.HAVE_METADATA && Number.isFinite(audio.duration)
           ? audio.duration
@@ -233,6 +335,11 @@ function App() {
       setIsAudioLoading(false);
       setPlaybackError("Could not play this song. Check the backend connection and try again.");
     };
+    const handleMasterCanPlay = () => {
+      if (playbackModeRef.current === "studio" && !audio.paused) {
+        synchronizeStemTracks(audio.currentTime, true);
+      }
+    };
 
     audio.addEventListener("play", handlePlay);
     audio.addEventListener("pause", handlePause);
@@ -241,6 +348,7 @@ function App() {
     audio.addEventListener("waiting", handleLoading);
     audio.addEventListener("playing", handleReady);
     audio.addEventListener("canplay", handleReady);
+    audio.addEventListener("canplay", handleMasterCanPlay);
     audio.addEventListener("error", handleError);
     audio.addEventListener("timeupdate", handleTimeUpdate);
     audio.addEventListener("loadedmetadata", updateDuration);
@@ -254,34 +362,93 @@ function App() {
       audio.removeEventListener("waiting", handleLoading);
       audio.removeEventListener("playing", handleReady);
       audio.removeEventListener("canplay", handleReady);
+      audio.removeEventListener("canplay", handleMasterCanPlay);
       audio.removeEventListener("error", handleError);
       audio.removeEventListener("timeupdate", handleTimeUpdate);
       audio.removeEventListener("loadedmetadata", updateDuration);
       audio.removeEventListener("durationchange", updateDuration);
       stopWaveformAnimation();
     };
-  }, [updateWaveformPosition]);
+  }, [synchronizeStemTracks, updateWaveformPosition]);
 
   useEffect(() => {
     if (!currentSong) {
-      setWaveform(null);
-      setWaveformLoading(false);
-      setWaveformError("");
-      return;
-    }
-
-    const cached = waveformCache.get(currentSong.id);
-    if (cached) {
-      setWaveform(cached);
-      setWaveformLoading(false);
-      setWaveformError("");
       return;
     }
 
     const controller = new AbortController();
-    setWaveform(null);
-    setWaveformLoading(true);
-    setWaveformError("");
+    let pollTimer: number | undefined;
+    const songId = currentSong.id;
+    const refreshSeparation = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/songs/${encodeURIComponent(songId)}/separation`, {
+          signal: controller.signal,
+        });
+        if (response.status === 404) {
+          setSeparation(null);
+          setSeparationStatus("none");
+          setSeparationError("");
+          setStemTracks([]);
+          return;
+        }
+        if (!response.ok) throw new Error(`Separation status failed (HTTP ${response.status}).`);
+        const info = await response.json() as SeparationInfo;
+        if (controller.signal.aborted) return;
+        setSeparation(info);
+        setSeparationStatus(info.status);
+        setSeparationError("");
+
+        if (info.status === "ready") {
+          const stemsResponse = await fetch(
+            `${API_BASE_URL}/songs/${encodeURIComponent(songId)}/separations/${encodeURIComponent(info.separation_id)}/stems`,
+            { signal: controller.signal },
+          );
+          if (!stemsResponse.ok) throw new Error(`Could not load stems (HTTP ${stemsResponse.status}).`);
+          const payload = await stemsResponse.json() as { stems: StemInfo[] };
+          if (controller.signal.aborted) return;
+          const discovered = discoverStudioTracks(
+            Array.isArray(payload.stems) ? payload.stems : [], API_BASE_URL, songId, info.separation_id,
+          );
+          setStemTracks(discovered);
+          setTrackPreferences((previous) => {
+            const next = { ...previous };
+            for (const track of discovered) next[track.name] ??= { muted: false, volume: 1 };
+            return next;
+          });
+        } else if (info.status === "failed" || info.status === "rejected") {
+          setStemTracks([]);
+        }
+        if (!new Set(["ready", "failed", "rejected"]).has(info.status)) {
+          pollTimer = window.setTimeout(() => void refreshSeparation(), 3000);
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setSeparationError(error instanceof Error ? error.message : "Could not check separation status.");
+        pollTimer = window.setTimeout(() => void refreshSeparation(), 5000);
+      }
+    };
+
+    void refreshSeparation();
+    return () => {
+      controller.abort();
+      if (pollTimer !== undefined) window.clearTimeout(pollTimer);
+    };
+  }, [currentSong, separationRefresh]);
+
+  useEffect(() => {
+    if (playbackMode !== "studio") return;
+    synchronizeStemTracks(audioRef.current?.currentTime ?? currentTime);
+  }, [currentTime, playbackMode, soloTrack, synchronizeStemTracks, trackPreferences]);
+
+  useEffect(() => {
+    if (!currentSong) {
+      return;
+    }
+
+    const cached = waveformCache.get(currentSong.id);
+    if (cached) return;
+
+    const controller = new AbortController();
     fetch(`${API_BASE_URL}/songs/${encodeURIComponent(currentSong.id)}/waveform`, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) throw new Error(`Waveform request failed (HTTP ${response.status}).`);
@@ -333,7 +500,7 @@ function App() {
       }
 
       const nextTime = Math.min(maximum, Math.max(minimum, audio.currentTime + direction * step));
-      audio.currentTime = nextTime;
+      seekPlayback(nextTime);
       setCurrentTime(nextTime);
       updateWaveformPosition(nextTime, duration);
       setShowTimeTenths(event.shiftKey);
@@ -342,13 +509,26 @@ function App() {
 
     window.addEventListener("keydown", handleKeyboardSeek);
     return () => window.removeEventListener("keydown", handleKeyboardSeek);
-  }, [currentSong, duration, updateWaveformPosition]);
+  }, [currentSong, duration, seekPlayback, updateWaveformPosition]);
 
   function playSong(song: Song) {
     const audio = audioRef.current;
     if (!audio) return;
 
+    playbackModeRef.current = "original";
+    setPlaybackMode("original");
+    unloadTogether([...stemAudioRefs.current.values()]);
+    stemAudioRefs.current.clear();
+    setStemTracks([]);
+    setSoloTrack(null);
+
     setCurrentSong(song);
+    setSeparation(null);
+    setSeparationStatus("loading");
+    setSeparationError("");
+    setWaveform(waveformCache.get(song.id) ?? null);
+    setWaveformLoading(!waveformCache.has(song.id));
+    setWaveformError("");
     setPlaybackError("");
     setIsAudioLoading(true);
     setCurrentTime(0);
@@ -364,6 +544,8 @@ function App() {
     setWaveformBufferStart(0);
     audio.pause();
     audio.src = `http://127.0.0.1:8000/songs/${encodeURIComponent(song.id)}/audio`;
+    audio.muted = false;
+    audio.volume = 1;
     audio.load();
     updateWaveformPosition(0, null);
     audio.playbackRate = playbackRateRef.current;
@@ -410,7 +592,7 @@ function App() {
     const start = loopStartRef.current;
     const end = loopEndRef.current;
     if (start !== null && end !== null) nextTime = Math.min(end, Math.max(start, nextTime));
-    audio.currentTime = nextTime;
+    seekPlayback(nextTime);
     setCurrentTime(nextTime);
     setShowTimeTenths(false);
     updateWaveformPosition(nextTime, duration);
@@ -423,7 +605,59 @@ function App() {
 
     playbackRateRef.current = nextRate;
     setPlaybackRate(nextRate);
-    if (audio) audio.playbackRate = nextRate;
+    if (audio) setRateTogether(audio, [...stemAudioRefs.current.values()], nextRate);
+  }
+
+  function switchPlaybackMode(mode: "original" | "studio") {
+    const audio = audioRef.current;
+    if (mode === "studio" && !stemTracks.some((track) => !track.silent)) return;
+    playbackModeRef.current = mode;
+    setPlaybackMode(mode);
+    if (!audio) return;
+    audio.muted = mode === "studio";
+    if (mode === "studio") synchronizeStemTracks(audio.currentTime, !audio.paused);
+    else for (const stemAudio of stemAudioRefs.current.values()) stemAudio.pause();
+  }
+
+  async function requestSeparation() {
+    if (!currentSong || separationBusy) return;
+    setSeparationBusy(true);
+    setSeparationError("");
+    try {
+      const response = await fetch(`${API_BASE_URL}/songs/${encodeURIComponent(currentSong.id)}/separation`, {
+        method: "POST",
+      });
+      if (!response.ok) {
+        let message = `Could not start separation (HTTP ${response.status}).`;
+        try {
+          const body = await response.json() as { detail?: string };
+          if (body.detail) message = body.detail;
+        } catch { /* Keep the HTTP status message. */ }
+        throw new Error(message);
+      }
+      setSeparationStatus("submitting");
+      setSeparationRefresh((value) => value + 1);
+    } catch (error) {
+      setSeparationError(error instanceof Error ? error.message : "Could not start separation.");
+      // A timeout can mean the server accepted the job but the response was
+      // lost. Refresh status instead of inviting a duplicate submission.
+      setSeparationRefresh((value) => value + 1);
+    } finally {
+      setSeparationBusy(false);
+    }
+  }
+
+  function updateTrackPreference(name: string, update: Partial<TrackPreference>) {
+    setTrackPreferences((previous) => ({
+      ...previous,
+      [name]: { ...(previous[name] ?? { muted: false, volume: 1 }), ...update },
+    }));
+  }
+
+  function toggleSolo(name: string) {
+    const nextSolo = soloTrackRef.current === name ? null : name;
+    soloTrackRef.current = nextSolo;
+    setSoloTrack(nextSolo);
   }
 
   function handleSetLoopStart() {
@@ -511,6 +745,14 @@ function App() {
           audio.load();
         }
         setCurrentSong(null);
+        setPlaybackMode("original");
+        playbackModeRef.current = "original";
+        unloadTogether([...stemAudioRefs.current.values()]);
+        stemAudioRefs.current.clear();
+        setStemTracks([]);
+        setSeparation(null);
+        setSeparationStatus("none");
+        setSoloTrack(null);
         setIsPlaying(false);
         setIsAudioLoading(false);
         setPlaybackError("");
@@ -554,7 +796,8 @@ function App() {
   }, []);
 
   useEffect(() => {
-    void fetchSongs();
+    const timer = window.setTimeout(() => void fetchSongs(), 0);
+    return () => window.clearTimeout(timer);
   }, [fetchSongs]);
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
@@ -780,6 +1023,22 @@ function App() {
         <section className="player-card" aria-labelledby="player-heading">
           <h3 id="player-heading">Now playing</h3>
           <p className="player-song-name">{currentSong?.original_filename ?? "Select a song from your library."}</p>
+          <div className="playback-mode" role="group" aria-label="Playback source">
+            <button
+              className={`mode-button ${playbackMode === "original" ? "mode-button-active" : ""}`}
+              type="button"
+              aria-pressed={playbackMode === "original"}
+              onClick={() => switchPlaybackMode("original")}
+            >Original song</button>
+            <button
+              className={`mode-button ${playbackMode === "studio" ? "mode-button-active" : ""}`}
+              type="button"
+              aria-pressed={playbackMode === "studio"}
+              disabled={!stemTracks.some((track) => !track.silent)}
+              onClick={() => switchPlaybackMode("studio")}
+            >Multi-track</button>
+            {playbackMode === "studio" && <span className="mode-note">Original audio muted</span>}
+          </div>
           <div className="player-controls">
             <button className="player-control" data-playback-shortcut type="button" onClick={togglePlayback} disabled={!currentSong}>
               {isAudioLoading ? "Loading…" : isPlaying ? "Pause" : "Play"}
@@ -846,7 +1105,7 @@ function App() {
                         maximum = loopEnd;
                       }
                       const nextTime = Math.min(maximum, Math.max(minimum, audio.currentTime + direction * step));
-                      audio.currentTime = nextTime;
+                      seekPlayback(nextTime);
                       setCurrentTime(nextTime);
                       updateWaveformPosition(nextTime, duration);
                       setShowTimeTenths(event.shiftKey);
@@ -901,7 +1160,107 @@ function App() {
             </div>
           </div>
           {playbackError && <p className="playback-error" role="alert">{playbackError}</p>}
-          <audio ref={audioRef} preload="none" />
+          <audio ref={audioRef} preload="auto" muted={playbackMode === "studio"} />
+        </section>
+
+        <section className="studio-card" aria-labelledby="studio-heading">
+          <div className="studio-header">
+            <div>
+              <h3 id="studio-heading">Multi-track practice studio</h3>
+              <p className="studio-description">Discover separated parts and balance them for focused practice.</p>
+            </div>
+            {currentSong && (separationStatus === "none" || separationStatus === "failed" || separationStatus === "rejected") && (
+              <button className="studio-action" type="button" onClick={() => void requestSeparation()} disabled={separationBusy}>
+                {separationBusy ? "Starting…" : separationStatus === "none" ? "Separate stems" : "Try again"}
+              </button>
+            )}
+          </div>
+          {!currentSong && <p className="studio-message">Select a song to check for separated stems.</p>}
+          {currentSong && separationStatus === "loading" && <p className="studio-message" role="status">Checking for stems…</p>}
+          {currentSong && !["none", "loading", "ready", "failed", "rejected"].includes(separationStatus) && (
+            <p className="studio-message" role="status">Separation {separationStatus.replaceAll("_", " ")}… This panel updates automatically.</p>
+          )}
+          {currentSong && separationStatus === "none" && <p className="studio-message">No separation is available for this song yet.</p>}
+          {currentSong && separationStatus === "failed" && <p className="studio-error">Separation failed. You can try again.</p>}
+          {currentSong && separationStatus === "rejected" && (
+            <p className="studio-error" role="alert">{formatDisbandRejection(separation?.disband_error)}</p>
+          )}
+          {currentSong && separationStatus === "ready" && !stemTracks.some((track) => !track.silent) && (
+            <p className="studio-message">No playable stems were returned. Use the original-song player above.</p>
+          )}
+          {separationError && <p className="studio-error" role="alert">{separationError}</p>}
+          {stemTracks.length > 0 && (
+            <div className="track-list">
+              {stemTracks.map((track) => {
+                const preference = trackPreferences[track.name] ?? { muted: false, volume: 1 };
+                const effectivelyMuted = preference.muted || (soloTrack !== null && soloTrack !== track.name);
+                return (
+                  <div className={`track-row ${track.silent ? "track-silent" : ""}`} key={track.name}>
+                    {!track.silent && (
+                      <audio
+                        ref={(element) => {
+                          if (element) stemAudioRefs.current.set(track.name, element);
+                          else stemAudioRefs.current.delete(track.name);
+                        }}
+                        src={track.audioUrl}
+                        preload="auto"
+                        onLoadStart={() => setStemTrackState(track.name, { loadState: "loading" })}
+                        onCanPlay={() => {
+                          setStemTrackState(track.name, { loadState: "ready", error: "" });
+                          const master = audioRef.current;
+                          if (playbackModeRef.current === "studio" && master && !master.paused) {
+                            synchronizeStemTracks(master.currentTime, true);
+                          }
+                        }}
+                        onWaiting={() => setStemTrackState(track.name, { loadState: "loading" })}
+                        onError={() => setStemTrackState(track.name, { loadState: "error", error: "Could not load audio" })}
+                      />
+                    )}
+                    <div className="track-title">
+                      <span className={`track-indicator ${track.silent ? "indicator-silent" : track.loadState === "error" ? "indicator-error" : ""}`} aria-hidden="true" />
+                      <div>
+                        <strong>{INSTRUMENT_NAMES[track.name]}</strong>
+                        <span className="track-state">
+                          {track.silent ? "Silent stem" : track.loadState === "loading" ? "Loading audio…" : track.loadState === "error" ? track.error : `${formatFileSize(track.bytes ?? 0)}`}
+                        </span>
+                      </div>
+                    </div>
+                    <label className="track-volume">
+                      <span>Volume</span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.01"
+                        value={preference.volume}
+                        disabled={track.silent}
+                        aria-label={`${INSTRUMENT_NAMES[track.name]} volume`}
+                        onChange={(event) => updateTrackPreference(track.name, { volume: Number(event.currentTarget.value) })}
+                      />
+                    </label>
+                    <div className="track-actions">
+                      <button
+                        type="button"
+                        className="track-button"
+                        aria-pressed={preference.muted}
+                        disabled={track.silent}
+                        onClick={() => updateTrackPreference(track.name, { muted: !preference.muted })}
+                      >{preference.muted ? "Unmute" : "Mute"}</button>
+                      <button
+                        type="button"
+                        className={`track-button ${soloTrack === track.name ? "track-button-active" : ""}`}
+                        aria-pressed={soloTrack === track.name}
+                        disabled={track.silent}
+                        onClick={() => toggleSolo(track.name)}
+                      >{soloTrack === track.name ? "Unsolo" : "Solo"}</button>
+                    </div>
+                    {effectivelyMuted && !track.silent && <span className="visually-hidden">Muted</span>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {separation && <span className="visually-hidden">Separation job {separation.job_name}</span>}
         </section>
 
         <section className="upload-card" aria-labelledby="upload-heading">

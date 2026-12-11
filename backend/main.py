@@ -1,17 +1,21 @@
 import json
+import hashlib
 import math
 import os
 import re
 import tempfile
 import threading
+import asyncio
+import shutil
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import File, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
 
 try:
     from . import disband
@@ -61,6 +65,8 @@ SONGS_DIRECTORY = PROJECT_ROOT / "storage" / "songs"
 METADATA_DIRECTORY = SONGS_DIRECTORY / "metadata"
 WAVEFORMS_DIRECTORY = PROJECT_ROOT / "storage" / "waveforms"
 SEPARATION_MANAGER = SeparationManager()
+SEPARATION_DIRECTORY = PROJECT_ROOT / "storage" / "separations"
+SEPARATION_POLL_SECONDS = 15
 MAX_WAVEFORM_JSON_BYTES = 64 * 1024
 MAX_UPLOAD_SIZE = 50 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
@@ -72,10 +78,25 @@ ALLOWED_AUDIO_TYPES = {
     ".wav": {"audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"},
 }
 
+@asynccontextmanager
+async def lifespan(application):
+    monitor = asyncio.create_task(_separation_monitor())
+    application.state.separation_monitor = monitor
+    try:
+        yield
+    finally:
+        monitor.cancel()
+        try:
+            await monitor
+        except asyncio.CancelledError:
+            pass
+
+
 app = FastAPI(
     title="GuitarLab AI",
     description="AI-powered guitar learning and practice assistant",
-    version="0.1.0"
+    version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
@@ -85,6 +106,234 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+_SEPARATION_ID_PATTERN = re.compile(r"separation-[0-9a-f]{32}")
+_REMOTE_SEPARATION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_STEM_NAME_PATTERN = re.compile(r"[a-z]+(?:\.[a-z]+)*")
+_DISBAND_PROBLEM_TYPE_PATTERN = re.compile(r"[a-z0-9-]{1,80}")
+_DISBAND_REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
+_MAX_STEM_BYTES = 100 * 1024 * 1024
+
+
+def _sha256_file(path: Path) -> str:
+    """Hash a stored audio file incrementally without loading another copy."""
+    digest = hashlib.sha256()
+    with path.open("rb") as audio_file:
+        while chunk := audio_file.read(CHUNK_SIZE):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_audio_bytes_for_submission(path: Path) -> bytes:
+    """Read exactly as the separation endpoint prepares the request body."""
+    with path.open("rb") as audio_file:
+        return audio_file.read(MAX_UPLOAD_SIZE + 1)
+
+
+def _audio_integrity(path: Path, submitted_audio: bytes) -> dict[str, str | bool]:
+    """Compare the stored file digest with the exact bytes prepared for POST."""
+    stored_sha256 = _sha256_file(path)
+    submitted_sha256 = hashlib.sha256(submitted_audio).hexdigest()
+    return {
+        "stored_sha256": stored_sha256,
+        "submitted_sha256": submitted_sha256,
+        "matches": stored_sha256 == submitted_sha256,
+    }
+
+
+def _separation_record(song_id: str, separation_id: str) -> dict:
+    if re.fullmatch(r"[0-9a-fA-F]{32}", song_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid song ID.")
+    if (
+        _SEPARATION_ID_PATTERN.fullmatch(separation_id) is None
+        and _REMOTE_SEPARATION_ID_PATTERN.fullmatch(separation_id) is None
+    ):
+        raise HTTPException(status_code=400, detail="Invalid separation ID.")
+    try:
+        state = SEPARATION_MANAGER.read_state()
+    except (SeparationManagerError, SeparationStorageError):
+        raise HTTPException(status_code=503, detail="Separation state is unavailable.") from None
+    song_id = song_id.lower()
+    record = state["songs"].get(song_id)
+    if not isinstance(record, dict) or (
+        separation_id != record.get("job_name") and separation_id != record.get("separation_id")
+    ):
+        raise HTTPException(status_code=404, detail="Separation not found.")
+    return record
+
+
+def _current_separation_record(song_id: str) -> dict:
+    if re.fullmatch(r"[0-9a-fA-F]{32}", song_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid song ID.")
+    try:
+        state = SEPARATION_MANAGER.read_state()
+    except (SeparationManagerError, SeparationStorageError):
+        raise HTTPException(status_code=503, detail="Separation state is unavailable.") from None
+    record = state["songs"].get(song_id.lower())
+    if not isinstance(record, dict):
+        raise HTTPException(status_code=404, detail="Separation not found.")
+    return record
+
+
+def _safe_disband_error(record: dict) -> dict | None:
+    """Expose only the bounded diagnostics documented by Disband."""
+    diagnostic = record.get("disband_error")
+    if not isinstance(diagnostic, dict):
+        return None
+    status_code = diagnostic.get("status_code")
+    if type(status_code) is not int or not 400 <= status_code < 500:
+        return None
+    result = {"status_code": status_code}
+    problem_type = diagnostic.get("problem_type")
+    if isinstance(problem_type, str) and _DISBAND_PROBLEM_TYPE_PATTERN.fullmatch(problem_type):
+        result["problem_type"] = problem_type
+    request_id = diagnostic.get("request_id")
+    if isinstance(request_id, str) and _DISBAND_REQUEST_ID_PATTERN.fullmatch(request_id):
+        result["request_id"] = request_id
+    return result
+
+
+def _stem_entries(record: dict, song_id: str | None = None) -> list[dict]:
+    stems = record.get("stems")
+    if not isinstance(stems, dict):
+        return []
+    result = []
+    for name, info in stems.items():
+        if not isinstance(name, str) or _STEM_NAME_PATTERN.fullmatch(name) is None or not isinstance(info, dict):
+            continue
+        if info.get("silent") is True:
+            result.append({"name": name, "silent": True, "bytes": None})
+        elif (
+            song_id is not None
+            and isinstance(info.get("mp3"), str)
+            and type(info.get("bytes")) is int
+            and info["bytes"] > 0
+            and info["mp3"] == f"{song_id}/{record.get('job_name')}/{name.replace('.', '-')}.mp3"
+        ):
+            try:
+                root = SEPARATION_DIRECTORY.resolve(strict=True)
+                stem_path = (SEPARATION_DIRECTORY / info["mp3"]).resolve(strict=True)
+                if (
+                    stem_path.is_relative_to(root)
+                    and stem_path.is_file()
+                    and stem_path.stat().st_size == info["bytes"]
+                    and info["bytes"] <= _MAX_STEM_BYTES
+                ):
+                    result.append({"name": name, "silent": False, "bytes": info["bytes"]})
+            except (OSError, RuntimeError):
+                continue
+    return sorted(result, key=lambda item: item["name"])
+
+
+@app.get("/songs/{song_id}/separations/{separation_id}")
+async def get_song_separation(song_id: str, separation_id: str):
+    record = _separation_record(song_id, separation_id)
+    return {
+        "song_id": song_id.lower(),
+        "separation_id": record.get("separation_id") or record["job_name"],
+        "job_name": record["job_name"],
+        "disband_id": record.get("separation_id"),
+        "status": record["status"],
+        "disband_error": _safe_disband_error(record),
+        "stems": _stem_entries(record, song_id.lower()),
+    }
+
+
+@app.get("/songs/{song_id}/separation")
+async def get_current_song_separation(song_id: str):
+    record = _current_separation_record(song_id)
+    return {
+        "song_id": song_id.lower(),
+        "separation_id": record.get("separation_id") or record["job_name"],
+        "job_name": record["job_name"],
+        "disband_id": record.get("separation_id"),
+        "status": record["status"],
+        "disband_error": _safe_disband_error(record),
+        "stems": _stem_entries(record, song_id.lower()),
+    }
+
+
+@app.get("/songs/{song_id}/separations/{separation_id}/stems")
+async def list_song_separation_stems(song_id: str, separation_id: str):
+    record = _separation_record(song_id, separation_id)
+    return {
+        "song_id": song_id.lower(),
+        "separation_id": record.get("separation_id") or record["job_name"],
+        "job_name": record["job_name"],
+        "stems": _stem_entries(record, song_id.lower()),
+    }
+
+
+def _stem_entry(song_id: str, separation_id: str, stem_name: str) -> tuple[dict, dict]:
+    if _STEM_NAME_PATTERN.fullmatch(stem_name) is None:
+        raise HTTPException(status_code=400, detail="Invalid stem name.")
+    record = _separation_record(song_id, separation_id)
+    entry = next((stem for stem in _stem_entries(record, song_id.lower()) if stem["name"] == stem_name), None)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Stem not found.")
+    return record, entry
+
+
+@app.get("/songs/{song_id}/separations/{separation_id}/stems/{stem_name}")
+async def get_song_stem(song_id: str, separation_id: str, stem_name: str):
+    _, entry = _stem_entry(song_id, separation_id, stem_name)
+    return {"song_id": song_id.lower(), "separation_id": separation_id, **entry}
+
+
+@app.get("/songs/{song_id}/separations/{separation_id}/stems/{stem_name}/audio")
+async def stream_song_stem(song_id: str, separation_id: str, stem_name: str, range_header: str | None = Header(default=None, alias="Range")):
+    record, entry = _stem_entry(song_id, separation_id, stem_name)
+    if entry["silent"]:
+        raise HTTPException(status_code=404, detail="Silent stems do not have an audio file.")
+    relative = record.get("stems", {}).get(stem_name, {}).get("mp3")
+    expected_relative = f"{song_id.lower()}/{record['job_name']}/{stem_name.replace('.', '-')}.mp3"
+    if relative != expected_relative:
+        raise HTTPException(status_code=404, detail="Stem file not found.")
+    try:
+        root = SEPARATION_DIRECTORY.resolve(strict=True)
+        path = (SEPARATION_DIRECTORY / relative).resolve(strict=True)
+        file_size = path.stat().st_size
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=404, detail="Stem file not found.") from None
+    if not path.is_relative_to(root) or not path.is_file() or file_size != entry["bytes"] or file_size > _MAX_STEM_BYTES:
+        raise HTTPException(status_code=404, detail="Stem file not found.")
+
+    start, end, status = 0, file_size - 1, 200
+    headers = {"Accept-Ranges": "bytes"}
+    if range_header:
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if match is None or not any(match.groups()):
+            raise HTTPException(status_code=416, detail="Invalid byte range.", headers={"Content-Range": f"bytes */{file_size}"})
+        first, last = match.groups()
+        if not first:
+            suffix = int(last)
+            if suffix <= 0:
+                raise HTTPException(status_code=416, detail="Invalid byte range.", headers={"Content-Range": f"bytes */{file_size}"})
+            start = max(0, file_size - suffix)
+        else:
+            start = int(first)
+            end = min(file_size - 1, int(last)) if last else file_size - 1
+        if start >= file_size or end < start:
+            raise HTTPException(status_code=416, detail="Invalid byte range.", headers={"Content-Range": f"bytes */{file_size}"})
+        status = 206
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+    length = end - start + 1
+    headers["Content-Length"] = str(length)
+
+    async def file_chunks():
+        # Chunked reads avoid buffering an entire stem in application memory.
+        with path.open("rb") as audio:
+            audio.seek(start)
+            remaining = length
+            while remaining:
+                chunk = audio.read(min(CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(file_chunks(), status_code=status, media_type="audio/mpeg", headers=headers)
 
 
 @app.get("/")
@@ -233,8 +482,7 @@ async def create_song_separation(song_id: str):
             if audio_size <= 0:
                 raise HTTPException(status_code=422, detail="Song audio file is empty or invalid.")
             try:
-                with audio_path.open("rb") as audio_file:
-                    audio_content = audio_file.read(MAX_UPLOAD_SIZE + 1)
+                audio_content = _read_audio_bytes_for_submission(audio_path)
             except OSError:
                 raise HTTPException(status_code=404, detail="Song audio file could not be read.") from None
             if len(audio_content) > MAX_UPLOAD_SIZE:
@@ -244,6 +492,12 @@ async def create_song_separation(song_id: str):
                 )
             if not audio_content:
                 raise HTTPException(status_code=422, detail="Song audio file is empty or invalid.")
+            try:
+                integrity = _audio_integrity(audio_path, audio_content)
+            except OSError:
+                raise HTTPException(status_code=404, detail="Song audio file could not be read.") from None
+            if not integrity["matches"]:
+                raise HTTPException(status_code=409, detail="Song audio changed while preparing separation.")
             try:
                 reservation = SEPARATION_MANAGER.reserve(song_id)
             except DuplicateReservation:
@@ -279,10 +533,10 @@ async def create_song_separation(song_id: str):
                 detail="Separation state could not be updated.",
             ) from None
 
-    async def record_definite_rejection() -> None:
+    async def record_definite_rejection(details: dict | None = None) -> None:
         try:
             SEPARATION_MANAGER.record_rejection(
-                song_id, job_name, expected_revision=revision
+                song_id, job_name, expected_revision=revision, details=details
             )
         except (SeparationManagerError, SeparationStorageError):
             raise HTTPException(
@@ -294,7 +548,18 @@ async def create_song_separation(song_id: str):
         response = await disband.create_separation(audio_content, name=job_name)
     except disband.DisbandHTTPError as error:
         if 400 <= error.status_code < 500:
-            await record_definite_rejection()
+            diagnostic = {"status_code": error.status_code}
+            if (
+                isinstance(error.problem_type, str)
+                and _DISBAND_PROBLEM_TYPE_PATTERN.fullmatch(error.problem_type)
+            ):
+                diagnostic["problem_type"] = error.problem_type
+            if (
+                isinstance(error.request_id, str)
+                and _DISBAND_REQUEST_ID_PATTERN.fullmatch(error.request_id)
+            ):
+                diagnostic["request_id"] = error.request_id
+            await record_definite_rejection({"disband_error": diagnostic})
             raise HTTPException(
                 status_code=502,
                 detail="Disband rejected the separation request.",
@@ -342,12 +607,15 @@ async def create_song_separation(song_id: str):
         response = disband._validate_separation_response(response)
         separation_id = response["id"]
         remote_status = response["status"]
+        details = {"separation_id": separation_id}
+        if remote_status == "ready":
+            details["stems"] = await _persist_ready_stems(song_id, job_name, response)
         saved = SEPARATION_MANAGER.transition(
             song_id,
             job_name,
             remote_status,
             expected_revision=revision,
-            details={"separation_id": separation_id},
+            details=details,
         )
     except disband.DisbandResponseError:
         await record_ambiguous_submission()
@@ -376,6 +644,11 @@ async def _reconcile_active_separation() -> dict:
     operator workflow. It never submits a new separation.
     """
     try:
+        # SeparationStorage uses a process lock (flock). On the supported
+        # Python 3.14 runtime, asyncio.to_thread can leave asyncio.run waiting
+        # forever on executor shutdown. This operation only reads a small local
+        # JSON file; keep it synchronous until the storage layer has an async
+        # implementation with equivalent locking semantics.
         state = SEPARATION_MANAGER.read_state()
     except (SeparationManagerError, SeparationStorageError):
         return {"outcome": "state_unavailable"}
@@ -422,9 +695,7 @@ async def _reconcile_active_separation() -> dict:
         if active["status"] == LOCAL_SUBMITTING:
             try:
                 updated = SEPARATION_MANAGER.mark_submission_unknown(
-                    active["song_id"],
-                    active["job_name"],
-                    expected_revision=revision,
+                    active["song_id"], active["job_name"], expected_revision=revision,
                 )
                 revision = updated["revision"]
             except StaleSeparationUpdate:
@@ -440,13 +711,16 @@ async def _reconcile_active_separation() -> dict:
         }
 
     remote_job = matching_jobs[0]
+    details = {"separation_id": remote_job["id"]}
+    if remote_job["status"] == "ready":
+        try:
+            details["stems"] = await _persist_ready_stems(active["song_id"], active["job_name"], remote_job)
+        except (disband.DisbandServiceError, OSError):
+            return {"outcome": "download_unavailable", "job_name": active["job_name"]}
     try:
         saved = SEPARATION_MANAGER.transition(
-            active["song_id"],
-            active["job_name"],
-            remote_job["status"],
-            expected_revision=state["revision"],
-            details={"separation_id": remote_job["id"]},
+            active["song_id"], active["job_name"], remote_job["status"],
+            expected_revision=state["revision"], details=details,
         )
     except StaleSeparationUpdate:
         return {"outcome": "stale", "job_name": active["job_name"]}
@@ -463,8 +737,115 @@ async def _reconcile_active_separation() -> dict:
     }
 
 
+async def _persist_ready_stems(song_id: str, job_name: str, separation: dict) -> dict:
+    """Download non-silent MP3 stems and atomically place them under the job."""
+    if re.fullmatch(r"[0-9a-f]{32}", song_id) is None or re.fullmatch(r"separation-[0-9a-f]{32}", job_name) is None:
+        raise disband.DisbandResponseError("The local separation identity is invalid.")
+    stems = separation.get("stems")
+    if not isinstance(stems, dict):
+        raise disband.DisbandResponseError("Disband returned invalid ready stems.")
+    job_dir = SEPARATION_DIRECTORY / song_id / job_name
+    job_dir.mkdir(parents=True, exist_ok=True)
+    saved = {}
+    for stem_name, formats in stems.items():
+        if not isinstance(stem_name, str) or re.fullmatch(r"[a-z]+(?:\.[a-z]+)*", stem_name) is None:
+            raise disband.DisbandResponseError("Disband returned an invalid stem name.")
+        if isinstance(formats, dict) and formats.get("silent") is True:
+            saved[stem_name] = {"silent": True}
+            continue
+        if not isinstance(formats, dict) or "mp3" not in formats:
+            continue
+        info = formats["mp3"]
+        if not isinstance(info, dict):
+            raise disband.DisbandResponseError("Disband returned invalid stem metadata.")
+        filename = f"{stem_name.replace('.', '-')}.mp3"
+        destination = job_dir / filename
+        expected_bytes = info.get("bytes")
+        if type(expected_bytes) is not int or expected_bytes <= 0:
+            raise disband.DisbandResponseError("Disband returned invalid stem metadata.")
+        # A previous tick may have completed the atomic rename before state was
+        # committed (or a revision changed). Reuse a complete file on retry.
+        try:
+            if destination.is_file() and destination.stat().st_size == expected_bytes:
+                saved[stem_name] = {
+                    "mp3": f"{song_id}/{job_name}/{filename}",
+                    "bytes": expected_bytes,
+                }
+                continue
+        except OSError:
+            pass
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=job_dir, prefix=".stem-", suffix=".tmp", delete=False) as file:
+                temporary = Path(file.name)
+            result = await disband.download_stem(
+                info.get("url"), expected_bytes=expected_bytes, destination=temporary
+            )
+            # Retain compatibility with small mocked/legacy clients that return
+            # bytes; the production client streams directly into this temp file.
+            if isinstance(result, bytes):
+                if len(result) != expected_bytes:
+                    raise disband.DisbandResponseError("Downloaded stem size did not match the response.")
+                temporary.write_bytes(result)
+            elif result != expected_bytes or temporary.stat().st_size != expected_bytes:
+                raise disband.DisbandResponseError("Downloaded stem size did not match the response.")
+            os.replace(temporary, destination)
+            temporary = None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        saved[stem_name] = {"mp3": f"{song_id}/{job_name}/{filename}", "bytes": expected_bytes}
+    return saved
+
+
+async def _monitor_active_separation() -> dict:
+    """Reconcile uncertain submissions or poll the active remote job once."""
+    try:
+        state = SEPARATION_MANAGER.read_state()
+    except (SeparationManagerError, SeparationStorageError):
+        return {"outcome": "state_unavailable"}
+    active = state["active_job"]
+    if active is None:
+        return {"outcome": "idle"}
+    if active["status"] in {LOCAL_SUBMITTING, LOCAL_SUBMISSION_UNKNOWN}:
+        return await _reconcile_active_separation()
+    separation_id = state["songs"][active["song_id"]].get("separation_id")
+    if not isinstance(separation_id, str) or not separation_id:
+        return {"outcome": "missing_id"}
+    try:
+        remote = await disband.get_separation_status(separation_id, wait_seconds=0)
+        remote = disband._validate_separation_response(remote)
+        if remote["id"] != separation_id:
+            return {"outcome": "invalid_response"}
+        details = {"separation_id": separation_id}
+        if remote["status"] == "ready":
+            details["stems"] = await _persist_ready_stems(active["song_id"], active["job_name"], remote)
+        saved = SEPARATION_MANAGER.transition(
+            active["song_id"], active["job_name"], remote["status"],
+            expected_revision=state["revision"], details=details,
+        )
+        return {"outcome": "updated", "status": saved["status"]}
+    except StaleSeparationUpdate:
+        return {"outcome": "stale"}
+    except (disband.DisbandServiceError, SeparationManagerError, SeparationStorageError, OSError):
+        return {"outcome": "unavailable"}
+
+
+async def _separation_monitor() -> None:
+    """Lightweight single-task monitor; network and waits stay off request paths."""
+    while True:
+        try:
+            await _monitor_active_separation()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # A later tick retries status/download work; no POST is ever issued here.
+            pass
+        await asyncio.sleep(SEPARATION_POLL_SECONDS)
+
+
 @app.delete("/songs/{song_id}")
-def delete_song(song_id: str):
+async def delete_song(song_id: str):
     if re.fullmatch(r"[0-9a-fA-F]{32}", song_id) is None:
         raise HTTPException(status_code=400, detail="Invalid song ID.")
 
@@ -505,15 +886,62 @@ def delete_song(song_id: str):
         except (OSError, RuntimeError):
             raise HTTPException(status_code=404, detail="Cached waveform path is invalid.") from None
 
+        separation_song_dir = SEPARATION_DIRECTORY / song_id
         try:
-            if waveform_path.exists() or waveform_path.is_symlink():
-                waveform_path.unlink()
-            (SONGS_DIRECTORY / audio_path.name).unlink()
-            metadata_path.unlink()
-        except FileNotFoundError:
-            raise HTTPException(status_code=404, detail="Song files were not found during deletion.") from None
+            separation_root = SEPARATION_DIRECTORY.resolve()
+            if separation_song_dir.is_symlink():
+                raise HTTPException(status_code=404, detail="Separation storage path is invalid.")
+            if separation_song_dir.exists():
+                resolved_separation_dir = separation_song_dir.resolve(strict=True)
+                if not resolved_separation_dir.is_relative_to(separation_root) or not resolved_separation_dir.is_dir():
+                    raise HTTPException(status_code=404, detail="Separation storage path is invalid.")
+        except HTTPException:
+            raise
+        except (OSError, RuntimeError):
+            raise HTTPException(status_code=404, detail="Separation storage path is invalid.") from None
+
+        paths_to_stage = [audio_path, metadata_path]
+        if waveform_path.exists():
+            paths_to_stage.append(waveform_path)
+        if separation_song_dir.exists():
+            paths_to_stage.append(separation_song_dir)
+        staged: list[tuple[Path, Path]] = []
+        try:
+            for source in paths_to_stage:
+                temporary = source.with_name(f".{source.name}.deleting-{uuid4().hex}")
+                os.replace(source, temporary)
+                staged.append((source, temporary))
         except OSError as error:
-            raise HTTPException(status_code=500, detail="Could not delete the song files.") from error
+            for source, temporary in reversed(staged):
+                if temporary.exists():
+                    os.replace(temporary, source)
+            raise HTTPException(status_code=500, detail="Could not stage the song files for deletion.") from error
+
+        try:
+            # Submission reserves while holding this same per-song lock. The
+            # manager transaction also checks its global active slot, covering
+            # races with the background monitor. Restore staged files if state
+            # cannot be safely removed.
+            SEPARATION_MANAGER.remove_song_record(song_id)
+        except ReservationConflict:
+            for source, temporary in reversed(staged):
+                if temporary.exists():
+                    os.replace(temporary, source)
+            raise HTTPException(status_code=409, detail="Cannot delete a song with an active separation.") from None
+        except (SeparationManagerError, SeparationStorageError):
+            for source, temporary in reversed(staged):
+                if temporary.exists():
+                    os.replace(temporary, source)
+            raise HTTPException(status_code=503, detail="Separation state is unavailable.") from None
+
+        try:
+            for _, temporary in staged:
+                if temporary.is_dir():
+                    shutil.rmtree(temporary)
+                else:
+                    temporary.unlink()
+        except OSError as error:
+            raise HTTPException(status_code=500, detail="Could not remove staged song files.") from error
 
     return {"message": "Song deleted successfully."}
 
